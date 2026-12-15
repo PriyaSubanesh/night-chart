@@ -73,12 +73,15 @@ def hover_everything(page):
                 seen.append(line)
 
     remember()
-    for mark in page.query_selector_all("svg rect, svg circle, svg path, [data-date], [role=img] *")[:600]:
+    baseline = len(seen)
+    for mark in page.query_selector_all("svg rect, svg circle, svg path, [data-date], [role=img] *")[:400]:
         try:
-            mark.hover(timeout=300)
+            mark.hover(timeout=300, force=True)
             remember()
         except Exception:
             pass
+    if len(seen) - baseline >= 5:  # hovering the marks already revealed the values
+        return "\n".join(seen)
     for chart in page.query_selector_all("canvas, svg"):
         box = chart.bounding_box()
         if not box or box["width"] < 200:
@@ -86,7 +89,7 @@ def hover_everything(page):
         chart.scroll_into_view_if_needed()
         box = chart.bounding_box()
         for height in (0.3, 0.6, 0.9):
-            for x in range(2, int(box["width"]), 6):
+            for x in range(2, int(box["width"]), 8):
                 page.mouse.move(box["x"] + x, box["y"] + box["height"] * height)
                 page.wait_for_timeout(15)
                 remember()
@@ -94,6 +97,7 @@ def hover_everything(page):
 
 
 def collect_evidence(context, url):
+    t0 = time.time()
     page = context.new_page()
     responses = []
     page.on("response", lambda r: responses.append(r))
@@ -102,7 +106,9 @@ def collect_evidence(context, url):
     screenshot = page.screenshot(full_page=True)
     library = page.evaluate(LIBRARY_DATA_JS)
     html = page.content()
+    t1 = time.time()
     hovered = hover_everything(page)
+    log(f"Timing: page load {t1 - t0:.0f}s, hovering {time.time() - t1:.0f}s")
     bodies = []
     for r in responses:
         if r.request.resource_type in ("xhr", "fetch", "script", "document"):
