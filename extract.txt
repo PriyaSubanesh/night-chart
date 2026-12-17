@@ -96,7 +96,29 @@ def hover_everything(page):
     return "\n".join(seen)
 
 
+SHOTS = {}  # date code -> photo of the value box, filled by collect_evidence
+DATE_BUTTON = re.compile(r"^D\s?[0-9Oo]{2}$")
+
+
+def capture_value_images(page):
+    """The real chart shows each exact value as a picture of digits. Click every date button
+    and photograph the box that shows the value."""
+    shots = {}
+    buttons = page.get_by_role("button", name=DATE_BUTTON)
+    for i in range(buttons.count()):
+        button = buttons.nth(i)
+        name = re.sub(r"\s", "", button.inner_text()).upper().replace("O", "0")
+        button.scroll_into_view_if_needed()
+        button.click(timeout=3000)
+        page.wait_for_timeout(400)
+        box = page.get_by_text(re.compile("USD")).first.locator("xpath=..")
+        shots[name] = box.screenshot()
+    return shots
+
+
 def collect_evidence(context, url):
+    global SHOTS
+    SHOTS = {}
     t0 = time.time()
     page = context.new_page()
     responses = []
@@ -116,6 +138,11 @@ def collect_evidence(context, url):
                 bodies.append(f"--- response ---\n{r.text()[:100000]}")
             except Exception:
                 pass
+    try:
+        SHOTS = capture_value_images(page)
+        log(f"Photographed {len(SHOTS)} value boxes")
+    except Exception as error:
+        log(f"Could not photograph the value boxes: {redact(str(error))[:200]}")
     page.close()
     text = redact(
         f"## CHART LIBRARY DATA\n{library}\n\n## TEXT SEEN WHILE HOVERING\n{hovered}\n\n"
@@ -162,6 +189,37 @@ def ask_gemini(evidence, screenshot, complaint):
         config=types.GenerateContentConfig(response_mime_type="application/json", temperature=0),
     )
     return json.loads(reply.text)
+
+
+IMAGE_PROMPT = """Each image is a small box from a revenue chart: a label like 'D01 · USD' and then a revenue
+number drawn in a pixel-style font. Read the number in every image exactly. The date label in each image
+must match the name given before it. Return JSON only."""
+
+
+def read_value_images(careful):
+    """Read the digits with Gemini. 'careful' asks for each digit separately, a different method,
+    so that two readings agreeing is a real check."""
+    how = ('Return {"D01": [3,5,0,9,8], ...}: each number as a list of its digits, one by one.'
+           if careful else 'Return {"D01": 35098, ...}: whole dollars, digits only.')
+    parts = [f"{IMAGE_PROMPT}\n{how}"]
+    for date, png in SHOTS.items():
+        parts += [f"{date}:", types.Part.from_bytes(data=png, mime_type="image/png")]
+    reply = generate(parts, types.GenerateContentConfig(response_mime_type="application/json", temperature=0))
+    data = json.loads(reply.text)
+    return {str(k).upper(): int("".join(map(str, v)) if isinstance(v, list) else str(v).replace(",", "").strip())
+            for k, v in data.items()}
+
+
+def report_from_images(evidence):
+    first, second = read_value_images(False), read_value_images(True)
+    if set(first) != set(SHOTS) or first != second:
+        bad = sorted(d for d in set(first) | set(second) | set(SHOTS) if first.get(d) != second.get(d) or d not in first)
+        raise ValueError(f"the two readings of the digit images disagree or are incomplete: {bad}")
+    found = re.search(r"Assignment ID\W*([0-9a-fA-F]{12,})", evidence)
+    if not found:
+        raise ValueError("assignment ID not found on the chart page")
+    rows = [{"date": d, "revenue": v} for d, v in first.items()]
+    return validate({"assignment": found.group(1), "expected_count": len(SHOTS), "values": rows}, evidence)
 
 
 def validate(answer, evidence):
@@ -293,12 +351,15 @@ def watch():
         log("Waiting for a chart")
         last_reload = time.time()
         submitted = False  # one submission for each time the chart opens
+        missing, last_beat = 0, time.time()
         while True:
             try:
                 controls = page.locator(CONTROLS)
                 if controls.count() == 0:
-                    log("Question not found. Are you still signed in? Run: python agent.py login")
-                    page.reload(wait_until="networkidle")
+                    missing += 1
+                    if missing in (1, 10, 120):  # first time, then ~5 min and ~1 hour
+                        log("Question not found (network blip, or signed out?). If this keeps repeating, run: python agent.py login")
+                    page.goto(env("GA_URL"), wait_until="networkidle")
                 elif controls.get_attribute("hidden") is None:
                     if not submitted:
                         log("Chart is open")
@@ -308,6 +369,10 @@ def watch():
                             log("Submitted. Check after_submit.png")
                 else:
                     submitted = False
+                    missing = 0
+                    if time.time() - last_beat > 1800:
+                        log("Still watching. No chart open.")
+                        last_beat = time.time()
                     if time.time() - last_reload > 600:
                         page.reload(wait_until="networkidle")
                         last_reload = time.time()
@@ -328,7 +393,10 @@ def solve(context, page, url):
     for attempt in range(1, 4):
         try:
             evidence, screenshot = collect_evidence(context, url)
-            report = validate(ask_gemini(evidence, screenshot, complaint), evidence)
+            if SHOTS:
+                report = report_from_images(evidence)
+            else:
+                report = validate(ask_gemini(evidence, screenshot, complaint), evidence)
             link = publish(report)
             log(f"Published {link}")
             submit(page, link)
